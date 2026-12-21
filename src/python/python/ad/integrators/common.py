@@ -261,24 +261,26 @@ class ADIntegrator(mi.CppADIntegrator):
         spp = sampler.sample_count()
 
         # Compute discrete sample position
-        idx = dr.arange(mi.UInt32, dr.prod(film_size) * spp)
+        lane = dr.arange(mi.UInt32, dr.prod(film_size) * spp)
 
         # Try to avoid a division by an unknown constant if we can help it
         log_spp = dr.log2i(spp)
         if 1 << log_spp == spp:
-            idx >>= dr.opaque(mi.UInt32, log_spp)
+            idx = lane >> dr.opaque(mi.UInt32, log_spp)
         else:
-            idx //= dr.opaque(mi.UInt32, spp)
+            idx = lane // dr.opaque(mi.UInt32, spp)
 
         # Compute the position on the image plane
         pos = mi.Vector2i()
         pos.y = idx // film_size[0]
         pos.x = dr.fma(mi.UInt32(mi.Int32(-film_size[0])), pos.y, idx)
 
+        # Address the full sampling grid before removing the filter border.
+        pos += mi.Vector2i(film.crop_offset())
+        sampler.set_sample_context(mi.Point2i(pos), lane - idx * spp)
+
         if film.sample_border():
             pos -= border_size
-
-        pos += mi.Vector2i(film.crop_offset())
 
         # Cast to floating point and add random offset
         jitter = sensor.jitter()
@@ -360,10 +362,9 @@ class ADIntegrator(mi.CppADIntegrator):
         spp = sampler.sample_count()
         sampler.set_samples_per_wavefront(spp)
 
-        film_size = film.crop_size()
-
-        if film.sample_border():
-            film_size += 2 * film.rfilter().border_size()
+        border = film.rfilter().border_size() if film.sample_border() else 0
+        film_size = film.crop_size() + 2 * border
+        sampler.set_film_size(film.size() + 2 * border)
 
         wavefront_size = dr.prod(film_size) * spp
 

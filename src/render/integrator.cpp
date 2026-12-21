@@ -201,15 +201,15 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
 
     // Render on a larger film if the 'high quality edges' feature is enabled
     Film *film = sensor->film();
-    ScalarVector2u film_size = film->crop_size();
-    if (film->sample_border())
-        film_size += 2 * film->rfilter()->border_size();
+    int32_t border = film->sample_border() ? (int32_t) film->rfilter()->border_size() : 0;
+    ScalarVector2u film_size = film->crop_size() + 2 * border;
 
     // Potentially adjust the number of samples per pixel if spp != 0
     Sampler *sensor_sampler = sensor->sampler();
     if (spp)
         sensor_sampler->set_sample_count(spp);
     spp = sensor_sampler->sample_count();
+    sensor_sampler->set_film_size(film->size() + 2 * border);
 
     uint32_t spp_per_pass = (m_samples_per_pass == (uint32_t) -1)
                                     ? spp
@@ -295,8 +295,7 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
                     auto [offset, size, block_id] = spiral.next_block();
                     Assert(dr::prod(size) != 0);
 
-                    if (film->sample_border())
-                        offset -= film->rfilter()->border_size();
+                    offset -= border;
 
                     block->set_size(size);
                     block->set_offset(offset);
@@ -379,7 +378,6 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
                                     dr::opaque<UInt32>(spp_div_s.shift)),
                             width_div(lp.width_mul, lp.width_shift);
 
-        int32_t border = film->sample_border() ? (int32_t) film->rfilter()->border_size() : 0;
         UInt32 width = lp.crop_size.x() + (uint32_t) (2 * border);
 
         // Consecutive lanes hold the samples of one pixel (needed by coalescing)
@@ -389,6 +387,9 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
                x     = dr::fnmadd(y, width, pixel);
 
         Vector2i pos = Vector2i(Int32(x), Int32(y)) + (Point2i(lp.crop_offset) - border);
+
+        // Each lane starts at its within-pixel offset. advance() handles later passes.
+        sampler->set_sample_context(Point2i(pos + border), idx - pixel * spp_per_pass);
 
         // Mapping from pixel coordinates to the unit square of the crop window
         Vector2f scale  = 1.f / Vector2f(lp.crop_size),
@@ -446,6 +447,17 @@ MI_VARIANT void SamplingIntegrator<Float, Spectrum>::render_block(const Scene *s
         seed += block_id * pixel_count;
 
         const Film *film = sensor->film();
+        int32_t border = film->sample_border() ? (int32_t) film->rfilter()->border_size() : 0;
+        uint32_t first_sample = 0;
+        if (sample_count < sampler->sample_count()) {
+            // Spiral::next_block() numbers passes in descending order. Use
+            // the block's pass even when workers finish out of order.
+            ScalarVector2u size = film->crop_size() + 2 * border;
+            uint32_t blocks_per_pass = dr::prod((size + block_size - 1) / block_size);
+            uint32_t passes_left = 1 + block_id / blocks_per_pass;
+            first_sample = sampler->sample_count() - passes_left * sample_count;
+        }
+
         Vector2f scale  = 1.f / Vector2f(film->crop_size()),
                  offset = -Vector2f(film->crop_offset()) * scale;
 
@@ -459,7 +471,9 @@ MI_VARIANT void SamplingIntegrator<Float, Spectrum>::render_block(const Scene *s
             if (dr::any(pos >= block->size()))
                 continue;
 
-            Point2f pos_f = Point2f(Point2i(pos) + block->offset());
+            Point2i pixel = Point2i(pos) + block->offset();
+            sampler->set_sample_context(pixel + border, first_sample);
+            Point2f pos_f(pixel);
             for (uint32_t j = 0; j < sample_count && !should_stop(); ++j) {
                 render_sample(scene, sensor, sampler, block, aovs, pos_f,
                               scale, offset);

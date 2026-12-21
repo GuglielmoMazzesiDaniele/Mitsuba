@@ -9603,6 +9603,17 @@ must be called with ``wavefront_size`` matching the size of the wavefront.)doc";
 
 static const char *__doc_mitsuba_Sampler_seeded = R"doc(Return whether the sampler was seeded)doc";
 
+static const char *__doc_mitsuba_Sampler_set_film_size =
+R"doc(Configure the full sampling grid before forking or cloning a sampler.
+The grid includes any reconstruction filter border and is independent
+of the crop window. Forks and clones should preserve this setting.)doc";
+
+static const char *__doc_mitsuba_Sampler_set_sample_context =
+R"doc(Identify the first sample in each lane after seeding a camera sampler.
+Pixel coordinates are relative to the full sampling grid. The sample
+index is zero-based within the pixel and includes earlier passes.
+Subsequent calls to advance() step by the samples per wavefront.)doc";
+
 static const char *__doc_mitsuba_Sampler_set_sample_count = R"doc(Set the number of samples per pixel)doc";
 
 static const char *__doc_mitsuba_Sampler_set_samples_per_wavefront = R"doc(Set the number of samples per pixel per pass in wavefront modes (default is 1))doc";

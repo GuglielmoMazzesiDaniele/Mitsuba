@@ -24,30 +24,33 @@ matrices. It uses a fixed table of 256 precomputed generators.
    - |int|
    - Number of samples per pixel (Default: 4)
 
- * - seed
-   - |int|
-   - Offset in blocks of ``sample_count`` sequence points (Default: 0)
-
-The sampler reserves a block of consecutive points per pixel in a single
-unscrambled sequence. The sum of the sampler and integrator seeds selects
-the first block. Coordinates are generated in single precision in every
-variant. Dimensions cycle when the sampler reaches the end of the table.
+The sampler reserves a block of consecutive points per pixel in raster
+order across the full sampling grid. Cropping and splitting a render into
+passes preserve these assignments. The sequence is unscrambled, so changing
+the seed repeats the same points. Coordinates are generated in single
+precision. Dimensions cycle at the end of the table.
 
 */
 
 template <typename Float, typename Spectrum>
 class SZSampler final : public Sampler<Float, Spectrum> {
 public:
-    MI_IMPORT_BASE(Sampler, m_sample_count, m_base_seed,
+    MI_IMPORT_BASE(Sampler, m_sample_count,
                    m_samples_per_wavefront, m_wavefront_size,
-                   m_dimension_index, m_sample_index,
-                   current_sample_index, seeded)
+                   m_dimension_index, m_sample_index, seeded)
     MI_IMPORT_TYPES()
 
     SZSampler(const Properties &props)
         : Base(props),
           m_columns(dr::load<ColumnBuffer>(sz::default_generators.data(),
                                            sz::default_generators.size())) {}
+
+    void set_film_size(const ScalarVector2u &size) override {
+        uint64_t pixels = uint64_t(size.x()) * size.y();
+        if (!pixels || !m_sample_count || pixels > index_capacity / m_sample_count)
+            Throw("SZ requires a nonempty sampling grid with at most 2^32 samples.");
+        m_film_width = size.x();
+    }
 
     void seed(UInt32 seed, uint32_t wavefront_size) override {
         Base::seed(seed, wavefront_size);
@@ -60,12 +63,19 @@ public:
         if (pixels * m_sample_count > index_capacity)
             Throw("The render requires more indices than the fixed SZ table supports.");
 
-        // All lanes of a pixel share its first index across passes.
+        // Standalone sampling has no film. Group consecutive lanes into pixels.
+        // Camera integrators replace this layout with explicit coordinates.
         UInt32 lane = dr::arange<UInt32>(m_wavefront_size);
-        UInt32 pixel = lane / spp_per_pass;
-        UInt32 first_block = seed + m_base_seed;
-        dr::make_opaque(first_block);
-        m_first_index = (first_block + pixel) * m_sample_count;
+        m_first_index = (lane / spp_per_pass) * m_sample_count + lane % spp_per_pass;
+    }
+
+    void set_sample_context(const Point2i &pixel, const UInt32 &sample_index) override {
+        Assert(seeded());
+        if (!m_film_width)
+            Throw("Call set_film_size() before set_sample_context().");
+
+        UInt32 rank = UInt32(pixel.y()) * m_film_width + UInt32(pixel.x());
+        m_first_index = rank * m_sample_count + sample_index;
     }
 
     ref<Sampler<Float, Spectrum>> fork() override {
@@ -84,8 +94,8 @@ public:
     Float next_1d(Mask active = true) override {
         Assert(seeded());
 
-        UInt32 index = (m_first_index + current_sample_index())
-                       & uint32_t(index_capacity - 1);
+        // The lane's initial offset is already included in m_first_index.
+        UInt32 index = m_first_index + m_sample_index * m_samples_per_wavefront;
         UInt32 dim = m_dimension_index++ & (sz::default_dimension_count - 1);
         UInt32 column = dim * sz::default_columns_per_generator;
         UInt32 coordinate = dr::zeros<UInt32>(dr::width(index));
@@ -142,14 +152,15 @@ public:
 private:
     SZSampler(const SZSampler &sampler)
         : Base(sampler), m_columns(sampler.m_columns),
-          m_first_index(sampler.m_first_index) {}
+          m_film_width(sampler.m_film_width), m_first_index(sampler.m_first_index) {}
 
     static constexpr uint64_t index_capacity =
         uint64_t(1) << sz::default_columns_per_generator;
 
-    using ColumnBuffer = DynamicBuffer<UInt32>;
+    using ColumnBuffer = mitsuba::DynamicBuffer<UInt32>;
 
     ColumnBuffer m_columns;
+    uint32_t m_film_width = 0;
     UInt32 m_first_index = 0;
 };
 

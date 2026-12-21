@@ -118,6 +118,22 @@ public:
     /// Set the number of samples per pixel
     virtual void set_sample_count(uint32_t spp) { m_sample_count = spp; }
 
+    /**
+     * Configure the full sampling grid before forking or cloning a sampler.
+     * The grid includes any reconstruction filter border and is independent
+     * of the crop window. Forks and clones should preserve this setting.
+     */
+    virtual void set_film_size(const ScalarVector2u & /* size */) { }
+
+    /**
+     * Identify the first sample in each lane after seeding a camera sampler.
+     * Pixel coordinates are relative to the full sampling grid. The sample
+     * index is zero-based within the pixel and includes earlier passes.
+     * Subsequent calls to advance() step by the samples per wavefront.
+     */
+    virtual void set_sample_context(const Point2i & /* pixel */,
+                                    const UInt32 & /* sample_index */) { }
+
     /// Return the size of the wavefront (or 0, if not seeded)
     uint32_t wavefront_size() const { return m_wavefront_size; };
 
