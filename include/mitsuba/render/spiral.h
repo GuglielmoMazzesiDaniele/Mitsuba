@@ -27,6 +27,14 @@ public:
     using Vector2u = Vector<uint32_t, 2>;
     using Point2i = Point<int32_t, 2>;
 
+    /// One block and the pass in which it was assigned
+    struct BlockInfo {
+        Vector2i offset;
+        Vector2u size;
+        uint32_t block_id;   ///< Unique identifier across all passes
+        uint32_t pass_index; ///< Zero-based pass index
+    };
+
     /// Create a new spiral generator for the given size, offset into a larger frame, and block size
     Spiral(const Vector2u &size,
            const Vector2u &offset,
@@ -36,7 +44,7 @@ public:
     /// Return the maximum block size
     uint32_t max_block_size() const { return m_block_size; }
 
-    /// Return the total number of blocks
+    /// Return the number of blocks per pass
     uint32_t block_count() { return m_block_count; }
 
     /// Reset the spiral to its initial state. Does not affect the number of passes.
@@ -48,6 +56,12 @@ public:
      * A size of zero indicates that the spiral traversal is done.
      */
     std::tuple<Vector2i, Vector2u, uint32_t> next_block();
+
+    /**
+     * Assign the next block and report its pass under the same lock.
+     * As with next_block(), a size of zero indicates the end of traversal.
+     */
+    BlockInfo next_block_with_pass();
 
     MI_DECLARE_CLASS(Spiral)
 protected:
@@ -61,6 +75,7 @@ protected:
     Direction direction;      //< Current spiral direction
     uint32_t m_block_counter; //< Number of blocks generated so far
     uint32_t m_block_count;   //< Number of blocks to be generated in pass
+    uint32_t m_pass_count;    //< Total number of passes
     uint32_t m_passes_left;   //< Remaining spiral passes to be generated
     uint32_t m_block_size;    //< Size of the (square) blocks (in pixels)
     uint32_t m_steps_left;    //< Steps before next change of direction

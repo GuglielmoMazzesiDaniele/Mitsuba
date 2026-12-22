@@ -292,16 +292,16 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
                 // Render up to 'grain_size' image blocks
                 for (uint32_t i = range.begin();
                      i != range.end() && !should_stop(); ++i) {
-                    auto [offset, size, block_id] = spiral.next_block();
-                    Assert(dr::prod(size) != 0);
+                    const Spiral::BlockInfo info = spiral.next_block_with_pass();
+                    Assert(dr::prod(info.size) != 0);
 
-                    offset -= border;
+                    block->set_size(info.size);
+                    block->set_offset(info.offset - border);
 
-                    block->set_size(size);
-                    block->set_offset(offset);
-
+                    const uint32_t first_sample = info.pass_index * spp_per_pass;
                     render_block(scene, sensor, sampler, block, aovs.get(),
-                                 spp_per_pass, seed, block_id, block_size);
+                                 spp_per_pass, seed, info.block_id, block_size,
+                                 first_sample);
 
                     film->put_block(block);
 
@@ -438,7 +438,8 @@ MI_VARIANT void SamplingIntegrator<Float, Spectrum>::render_block(const Scene *s
                                                                    uint32_t sample_count,
                                                                    UInt32 seed,
                                                                    uint32_t block_id,
-                                                                   uint32_t block_size) const {
+                                                                   uint32_t block_size,
+                                                                   uint32_t first_sample) const {
 
     if constexpr (!dr::is_array_v<Float>) {
         uint32_t pixel_count = block_size * block_size;
@@ -448,16 +449,6 @@ MI_VARIANT void SamplingIntegrator<Float, Spectrum>::render_block(const Scene *s
 
         const Film *film = sensor->film();
         int32_t border = film->sample_border() ? (int32_t) film->rfilter()->border_size() : 0;
-        uint32_t first_sample = 0;
-        if (sample_count < sampler->sample_count()) {
-            // Spiral::next_block() numbers passes in descending order. Use
-            // the block's pass even when workers finish out of order.
-            ScalarVector2u size = film->crop_size() + 2 * border;
-            uint32_t blocks_per_pass = dr::prod((size + block_size - 1) / block_size);
-            uint32_t passes_left = 1 + block_id / blocks_per_pass;
-            first_sample = sampler->sample_count() - passes_left * sample_count;
-        }
-
         Vector2f scale  = 1.f / Vector2f(film->crop_size()),
                  offset = -Vector2f(film->crop_offset()) * scale;
 
@@ -490,6 +481,7 @@ MI_VARIANT void SamplingIntegrator<Float, Spectrum>::render_block(const Scene *s
         DRJIT_MARK_USED(seed);
         DRJIT_MARK_USED(block_id);
         DRJIT_MARK_USED(block_size);
+        DRJIT_MARK_USED(first_sample);
         Throw("Not implemented for JIT arrays.");
     }
 }

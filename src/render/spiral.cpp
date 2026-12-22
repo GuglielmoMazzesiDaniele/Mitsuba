@@ -6,8 +6,8 @@ NAMESPACE_BEGIN(mitsuba)
 
 Spiral::Spiral(const Vector2u &size, const Vector2u &offset,
                uint32_t block_size, uint32_t passes)
-    : m_size(size), m_offset(offset), m_passes_left(passes),
-      m_block_size(block_size) {
+    : m_size(size), m_offset(offset), m_pass_count(passes),
+      m_passes_left(passes), m_block_size(block_size) {
 
     m_blocks = (size + (block_size - 1)) / block_size;
     m_block_count = dr::prod(m_blocks);
@@ -24,6 +24,11 @@ void Spiral::reset() {
 }
 
 std::tuple<Spiral::Vector2i, Spiral::Vector2u, uint32_t> Spiral::next_block() {
+    const BlockInfo info = next_block_with_pass();
+    return { info.offset, info.size, info.block_id };
+}
+
+Spiral::BlockInfo Spiral::next_block_with_pass() {
     // Reimplementation of the spiraling block generator by Adam Arbree.
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -32,7 +37,7 @@ std::tuple<Spiral::Vector2i, Spiral::Vector2u, uint32_t> Spiral::next_block() {
             --m_passes_left;
             reset();
         } else {
-            return { 0, 0, (uint32_t) -1 };
+            return { 0, 0, (uint32_t) -1, (uint32_t) -1 };
         }
     }
 
@@ -67,7 +72,8 @@ std::tuple<Spiral::Vector2i, Spiral::Vector2u, uint32_t> Spiral::next_block() {
         } while (dr::any(m_position < 0 || m_position >= m_blocks));
     }
 
-    return { offset + m_offset, size, block_id };
+    return { Vector2i(offset + m_offset), size, block_id,
+             m_pass_count - m_passes_left };
 }
 
 NAMESPACE_END(mitsuba)

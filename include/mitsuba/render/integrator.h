@@ -436,6 +436,7 @@ public:
 protected:
     SamplingIntegrator(const Properties &props);
 
+    /// Render sample_count samples per pixel starting at index first_sample (zero-based).
     virtual void render_block(const Scene *scene,
                               const Sensor *sensor,
                               Sampler *sampler,
@@ -444,7 +445,8 @@ protected:
                               uint32_t sample_count,
                               UInt32 seed,
                               uint32_t block_id,
-                              uint32_t block_size) const;
+                              uint32_t block_size,
+                              uint32_t first_sample) const;
 
     /**
      * \brief Render a single sample at the given pixel position

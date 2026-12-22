@@ -77,3 +77,18 @@ def test03_normal_film(variant_scalar_rgb):
     # Resetting and re-querying the blocks should yield the exact same results.
     s.reset()
     check_first_blocks(extract_blocks(s), expected, n_total=110)
+
+
+def test04_multiple_passes(variant_scalar_rgb):
+    # The original three-value API still visits each partial block once per pass.
+    spiral = mi.Spiral([5, 3], [7, 9], block_size=2, passes=3)
+    blocks = extract_blocks(spiral)
+    assert spiral.block_count() == 6
+    assert len(blocks) == 18
+    assert len({block_id for _, _, block_id in blocks}) == 18
+
+    expected = {((7 + x, 9 + y), (min(2, 5 - x), min(2, 3 - y)))
+                for y in range(0, 3, 2) for x in range(0, 5, 2)}
+    for start in range(0, len(blocks), spiral.block_count()):
+        batch = blocks[start:start + spiral.block_count()]
+        assert {(tuple(offset), tuple(size)) for offset, size, _ in batch} == expected
