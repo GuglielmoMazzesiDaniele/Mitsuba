@@ -81,9 +81,12 @@ Sampler<Float, Spectrum>::set_samples_per_wavefront(uint32_t samples_per_wavefro
     if constexpr (!dr::is_array_v<Float>)
         Throw("set_samples_per_wavefront should not be used in scalar variants of the renderer.");
 
-    m_samples_per_wavefront = samples_per_wavefront;
-    if (m_sample_count % m_samples_per_wavefront != 0)
+    if (samples_per_wavefront == 0)
+        Throw("samples_per_wavefront must be positive!");
+    if (m_sample_count % samples_per_wavefront != 0)
         Throw("sample_count should be a multiple of samples_per_wavefront!");
+
+    m_samples_per_wavefront = samples_per_wavefront;
 }
 
 MI_VARIANT typename Sampler<Float, Spectrum>::UInt32
