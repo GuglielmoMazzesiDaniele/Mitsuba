@@ -1,10 +1,11 @@
 #include <mitsuba/core/properties.h>
-#include <mitsuba/core/random.h>
 #include <mitsuba/core/spectrum.h>
 #include <mitsuba/render/sampler.h>
 #include <drjit/array_traverse.h>
 #include <drjit/if_stmt.h>
+#include <drjit/random.h>
 #include <drjit/while_loop.h>
+#include <algorithm>
 #include <limits>
 
 #include "sz/sz-tables.h"
@@ -30,15 +31,17 @@ generator matrices. Each matrix maps a 64-bit index to a 32-bit coordinate.
 
  * - pixel_order
    - |string|
-   - Assign pixel ranks in :monosp:`raster` order (default) or :monosp:`morton`
-     order. Morton order interleaves the bits of the pixel coordinates.
+   - Choose :monosp:`raster` (default), :monosp:`morton` or :monosp:`zhash`.
+     Morton order interleaves the bits of the pixel coordinates. ZHash
+     permutes the four children of each Morton node using its original
+     prefix, preserving consecutive ranks within aligned square tiles.
 
 The sampler reserves a block of consecutive points per pixel across the
 full sampling grid. Cropping and splitting a render into passes preserve
-these assignments. The sequence is unscrambled, so changing
-the seed repeats the same points. Coordinates are generated in single
+these assignments. All three orders are deterministic. Changing the seed
+repeats the same points. Coordinates are generated in single
 precision. Starting at dimension 256 (zero-based), the sampler uses
-pseudorandom values keyed by the global point index and dimension.
+Philox4x32 with the global point index and dimension as counters.
 
 */
 
@@ -52,43 +55,28 @@ public:
 
     SZSampler(const Properties &props)
         : Base(props),
-          m_pixel_order(props.get<std::string_view>("pixel_order", "raster")),
+          m_pixel_order(props.get<std::string_view>("pixel_order", "zhash")),
           m_columns(dr::load<ColumnBuffer>(sz::default_generators.data(),
-                                           sz::default_generators.size())) {}
-
-    void set_film_size(const ScalarVector2u &size) override {
-        if (!size.x() || !size.y() || !m_sample_count)
-            Throw("SZ requires a nonempty sampling grid and a positive sample count.");
-
-        // Check the last index directly, since even a valid grid can have 2^64 samples.
-        constexpr uint64_t max_index = std::numeric_limits<uint64_t>::max();
-        const uint64_t rank_limit = (max_index - (m_sample_count - 1)) / m_sample_count;
-        if (m_pixel_order.max_rank(size) > rank_limit)
-            Throw("The SZ sampling grid exceeds the 64-bit index range.");
-        m_film_size = size;
+                                           sz::default_generators.size())) {
+        set_sample_count(m_sample_count);
     }
 
     void seed(UInt32 seed, uint32_t wavefront_size) override {
+        const uint32_t previous_size = m_wavefront_size;
         Base::seed(seed, wavefront_size);
 
         const uint32_t sample_stride = m_samples_per_wavefront;
         if (m_wavefront_size % sample_stride != 0)
             Throw("SZ sampler requires a whole number of pixels in the wavefront.");
 
-        // Standalone sampling has no film. Group consecutive lanes into pixels.
-        // Camera integrators replace this layout with explicit coordinates.
+        // Scalar rendering seeds every pixel. Consecutive single-lane seeds
+        // have the same rank bound, and the film and SPP setters handle changes.
+        if (previous_size != 1 || m_wavefront_size != 1)
+            establish_precision();
+
+        // Group standalone lanes into pixels until the camera supplies coordinates.
         UInt32 lane = dr::arange<UInt32>(m_wavefront_size);
-        m_first_index = UInt64(lane / sample_stride) * m_sample_count
-                      + UInt64(lane % sample_stride);
-    }
-
-    void set_sample_context(const Point2i &pixel, const UInt32 &sample_index) override {
-        Assert(seeded());
-        if (!m_film_size.x())
-            Throw("Call set_film_size() before set_sample_context().");
-
-        UInt64 rank = m_pixel_order.rank(pixel, m_film_size);
-        m_first_index = rank * m_sample_count + UInt64(sample_index);
+        m_first_index = first_index(UInt64(lane / sample_stride), lane % sample_stride);
     }
 
     ref<Sampler<Float, Spectrum>> fork() override {
@@ -108,20 +96,30 @@ public:
         Assert(seeded());
 
         // The lane's initial offset is already included in m_first_index.
-        UInt64 index = m_first_index + UInt64(m_sample_index) * m_samples_per_wavefront;
+        UInt32 low, high = 0;
+        if (m_64_bits_index) {
+            UInt64 index = m_first_index
+                         + dr::mul_wide(m_sample_index, m_samples_per_wavefront);
+            low = UInt32(index);
+            high = UInt32(index >> 32u);
+        } else {
+            low = UInt32(m_first_index) + m_sample_index * m_samples_per_wavefront;
+        }
+
         UInt32 dim = m_dimension_index++;
         UInt32 coordinate = dr::if_stmt(
-            std::make_tuple(index, dim), dim < sz::default_dimension_count,
-            [this, active](UInt64 i, UInt32 d) {
-                return evaluate_sz(i, d, active);
+            std::make_tuple(low, high, dim), dim < sz::default_dimension_count,
+            [this, active](UInt32 lo, UInt32 hi, UInt32 d) {
+                UInt32 column = d * sz::default_columns_per_generator;
+                UInt32 value = evaluate_word(lo, column, active);
+                // Over GF(2) the two halves of the matrix contribute via XOR.
+                if (m_64_bits_index)
+                    value ^= evaluate_word(hi, column + 32u, active);
+                return value;
             },
-            [active](UInt64 i, UInt32 d) {
-                // Preserve the original fallback for indices below 2^32.
-                UInt32 high = UInt32(i >> 32u);
-                auto [x, y] = sample_tea_32(UInt32(i), d);
-                UInt32 value = dr::select(high == 0u, y,
-                                          sample_tea_32(x ^ high, y).second);
-                return dr::select(active, value, 0u);
+            [active](UInt32 lo, UInt32 hi, UInt32 d) {
+                dr::Philox4x32<UInt32> rng(UInt64(0), lo, hi, d);
+                return dr::select(active, rng.next_uint32x4()[0], 0u);
             },
             "sz_dimension");
 
@@ -159,41 +157,93 @@ public:
                            sz::default_dimension_count, sz::default_columns_per_generator);
     }
 
+    void set_sample_count(uint32_t spp) override {
+        if (!spp)
+            Throw("SZ requires a positive sample count.");
+
+        Base::set_sample_count(spp);
+        establish_precision();
+    }
+
+    void set_sample_context(const Point2i &pixel, const UInt32 &sample_index) override {
+        Assert(seeded());
+        if (!m_film_size.x())
+            Throw("Call set_film_size() before set_sample_context().");
+
+        m_first_index = first_index(m_pixel_order.rank(pixel, m_film_size), sample_index);
+    }
+
+    void set_film_size(const ScalarVector2u &size) override {
+        if (!size.x() || !size.y())
+            Throw("SZ requires a nonempty sampling grid.");
+
+        m_film_size = size;
+        establish_precision();
+    }
+
     MI_DECLARE_CLASS(SZSampler)
 
 private:
     SZSampler(const SZSampler &sampler)
-        : Base(sampler), m_pixel_order(sampler.m_pixel_order),
-          m_columns(sampler.m_columns),
-          m_film_size(sampler.m_film_size), m_first_index(sampler.m_first_index) {}
+    : Base(sampler), m_pixel_order(sampler.m_pixel_order),
+      m_columns(sampler.m_columns),
+      m_film_size(sampler.m_film_size),
+      m_64_bits_rank(sampler.m_64_bits_rank),
+      m_64_bits_index(sampler.m_64_bits_index),
+      m_first_index(sampler.m_first_index) {}
 
-    UInt32 evaluate_sz(UInt64 index, UInt32 dim, Mask active) const {
-        UInt32 column = dim * sz::default_columns_per_generator;
-        UInt32 coordinate = dr::zeros<UInt32>(dr::width(index));
+    void establish_precision() {
+        // A cropped wavefront can cover only a small part of the full film.
+        const uint64_t pixels = m_wavefront_size / m_samples_per_wavefront;
+        uint64_t max_rank = pixels ? pixels - 1 : 0;
+        if (m_film_size.x())
+            max_rank = std::max(max_rank, m_pixel_order.max_rank(m_film_size));
 
-        std::tie(index, column, coordinate) = dr::while_loop(
-            std::make_tuple(index, column, coordinate),
-            [active](const UInt64 &index, const UInt32 &, const UInt32 &) {
-                return active && (index != 0u);
+        // Include the last offset of the last pass. Exactly 2^64 samples fit.
+        constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
+        const uint64_t last_offset = m_sample_count - 1u;
+        if (max_rank > (limit - last_offset) / m_sample_count)
+            Throw("The SZ sampling grid exceeds the 64-bit index range.");
+
+        m_64_bits_rank = max_rank > UINT32_MAX;
+        m_64_bits_index = max_rank * m_sample_count + last_offset > UINT32_MAX;
+    }
+
+    UInt64 first_index(UInt64 rank, UInt32 sample_index) const {
+        if (m_64_bits_rank)
+            return rank * m_sample_count + UInt64(sample_index);
+        if (m_64_bits_index)
+            return dr::mul_wide(UInt32(rank), m_sample_count) + UInt64(sample_index);
+        return UInt64(UInt32(rank) * m_sample_count + sample_index);
+    }
+
+    UInt32 evaluate_word(UInt32 bits, UInt32 first_column, Mask active) const {
+        bits = dr::select(active, bits, 0u);
+        UInt32 coordinate = dr::zeros<UInt32>(dr::width(bits));
+
+        std::tie(bits, coordinate, first_column) = dr::while_loop(
+            std::make_tuple(bits, coordinate, first_column),
+            [](const UInt32 &bits, const UInt32 &, const UInt32 &) {
+                return bits != 0u;
             },
-            [this, active](UInt64 &index, UInt32 &column, UInt32 &coordinate) {
-                Mask selected = active && ((index & 1u) != 0u);
-                coordinate ^= dr::gather<UInt32>(m_columns, column, selected);
-                index >>= 1u;
-                ++column;
+            [this](UInt32 &bits, UInt32 &coordinate, const UInt32 &base) {
+                // Visit the lowest set bit, then clear it to skip zero columns.
+                UInt32 column = base + dr::tzcnt(bits);
+                coordinate ^= dr::gather<UInt32>(m_columns, column, bits != 0u);
+                bits &= bits - 1u;
             },
             "sz_sample");
         return coordinate;
     }
 
-    static_assert(sz::default_columns_per_generator == 64);
+    using ColumnBuffer = DynamicBuffer<UInt32>;
 
-    using ColumnBuffer = mitsuba::DynamicBuffer<UInt32>;
-
-    sz::PixelOrder m_pixel_order;
     ColumnBuffer m_columns;
     ScalarVector2u m_film_size = ScalarVector2u(0);
-    UInt64 m_first_index = 0;
+    sz::PixelOrder m_pixel_order;
+    bool m_64_bits_rank        = false;
+    bool m_64_bits_index       = false;
+    UInt64 m_first_index       = 0;
 };
 
 MI_EXPORT_PLUGIN(SZSampler)
