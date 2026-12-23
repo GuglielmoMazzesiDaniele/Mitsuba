@@ -31,17 +31,24 @@ generator matrices. Each matrix maps a 64-bit index to a 32-bit coordinate.
 
  * - pixel_order
    - |string|
-   - Choose :monosp:`raster` (default), :monosp:`morton` or :monosp:`zhash`.
-     Morton order interleaves the bits of the pixel coordinates. ZHash
-     permutes the four children of each Morton node using its original
-     prefix, preserving consecutive ranks within aligned square tiles.
+   - Choose :monosp:`raster`, :monosp:`morton` or :monosp:`zhash` (default).
+     Raster order assigns ranks row by row. Morton order interleaves the
+     bits of the pixel coordinates. ZHash permutes the four children of
+     each Morton node using its original prefix, preserving consecutive
+     ranks within aligned square tiles.
 
-The sampler reserves a block of consecutive points per pixel across the
-full sampling grid. Cropping and splitting a render into passes preserve
-these assignments. All three orders are deterministic. Changing the seed
-repeats the same points. Coordinates are generated in single
-precision. Starting at dimension 256 (zero-based), the sampler uses
-Philox4x32 with the global point index and dimension as counters.
+Each pixel receives :monosp:`sample_count` consecutive points starting at
+its rank in the full sampling grid multiplied by :monosp:`sample_count`.
+Cropping and splitting a render into passes preserve these assignments.
+All three orders are deterministic. Changing the seed repeats the same points.
+
+Coordinates are generated in single precision. Starting at dimension 256
+(zero-based), the sampler uses Philox4x32 with the global point index and
+dimension as counters.
+
+If the film size and sample count together require an index wider than
+64 bits, the sampler raises an exception. Set a valid configuration before
+reusing the sampler.
 
 */
 
@@ -55,9 +62,9 @@ public:
 
     SZSampler(const Properties &props)
         : Base(props),
-          m_pixel_order(props.get<std::string_view>("pixel_order", "zhash")),
           m_columns(dr::load<ColumnBuffer>(sz::default_generators.data(),
-                                           sz::default_generators.size())) {
+                                           sz::default_generators.size())),
+          m_pixel_order(props.get<std::string_view>("pixel_order", "zhash")) {
         set_sample_count(m_sample_count);
     }
 
@@ -185,12 +192,13 @@ public:
 
 private:
     SZSampler(const SZSampler &sampler)
-    : Base(sampler), m_pixel_order(sampler.m_pixel_order),
-      m_columns(sampler.m_columns),
-      m_film_size(sampler.m_film_size),
-      m_64_bits_rank(sampler.m_64_bits_rank),
-      m_64_bits_index(sampler.m_64_bits_index),
-      m_first_index(sampler.m_first_index) {}
+        : Base(sampler),
+          m_columns(sampler.m_columns),
+          m_pixel_order(sampler.m_pixel_order),
+          m_film_size(sampler.m_film_size),
+          m_64_bits_rank(sampler.m_64_bits_rank),
+          m_64_bits_index(sampler.m_64_bits_index),
+          m_first_index(sampler.m_first_index) {}
 
     void establish_precision() {
         // A cropped wavefront can cover only a small part of the full film.
@@ -239,8 +247,8 @@ private:
     using ColumnBuffer = DynamicBuffer<UInt32>;
 
     ColumnBuffer m_columns;
-    ScalarVector2u m_film_size = ScalarVector2u(0);
     sz::PixelOrder m_pixel_order;
+    ScalarVector2u m_film_size = ScalarVector2u(0);
     bool m_64_bits_rank        = false;
     bool m_64_bits_index       = false;
     UInt64 m_first_index       = 0;
