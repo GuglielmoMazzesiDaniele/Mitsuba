@@ -6,7 +6,9 @@
 #include <drjit/random.h>
 #include <drjit/while_loop.h>
 #include <algorithm>
+#include <optional>
 
+#include "scrambling/art_owen.h"
 #include "sz-z/sz-tables.h"
 #include "sz-z/z-index.h"
 
@@ -28,6 +30,17 @@ generator matrices. Each matrix maps a 64-bit index to a 32-bit coordinate.
    - |int|
    - Number of samples per pixel (Default: 4)
 
+ * - scramble
+   - |bool|
+   - Apply binary ART-Owen scrambling to the SZ coordinates (Default: False).
+     Each dimension uses the same tree across all pixels and passes.
+
+ * - seed
+   - |int|
+   - Offset added to the render seed when scrambling is enabled (Default: 0).
+     Standalone sampling uses a render seed of zero until the render
+     context is set.
+
  * - pixel_order
    - |string|
    - Choose :monosp:`raster`, :monosp:`morton`, :monosp:`zhash`
@@ -41,7 +54,8 @@ generator matrices. Each matrix maps a 64-bit index to a 32-bit coordinate.
 Each pixel receives :monosp:`sample_count` consecutive points starting at
 its rank in the full sampling grid multiplied by :monosp:`sample_count`.
 Cropping and splitting a render into passes preserve these assignments.
-All four orders are deterministic. Changing the seed repeats the same points.
+All four pixel orders are deterministic. When scrambling is disabled,
+changing the seed repeats the same points.
 
 Each axis of the full sampling grid, including the reconstruction filter
 border, may contain up to 65536 pixels. Pixel ranks occupy 32 bits.
@@ -51,14 +65,14 @@ count require more than 32 bits.
 
 Coordinates are generated in single precision. Starting at dimension 256
 (zero-based), the sampler uses Philox4x32 with the global point index and
-dimension as counters.
+dimension as counters. The fallback is independent of scrambling.
 
 */
 
 template <typename Float, typename Spectrum>
 class SZSampler final : public Sampler<Float, Spectrum> {
 public:
-    MI_IMPORT_BASE(Sampler, m_sample_count,
+    MI_IMPORT_BASE(Sampler, m_sample_count, m_base_seed,
                    m_samples_per_wavefront, m_wavefront_size,
                    m_dimension_index, m_sample_index, seeded)
     MI_IMPORT_TYPES()
@@ -69,6 +83,9 @@ public:
                                            sz::default_generators.size())),
           m_pixel_order(props.get<std::string_view>("pixel_order", "qart")) {
         set_sample_count(m_sample_count);
+        // Standalone sampling starts with render seed zero.
+        if (props.get<bool>("scramble", true))
+            m_scrambler.emplace(sz::default_dimension_count, UInt32(m_base_seed));
     }
 
     void seed(UInt32 seed, uint32_t wavefront_size) override {
@@ -125,6 +142,9 @@ public:
                 // Over GF(2) the two halves of the matrix contribute via XOR.
                 if (m_64_bits_index)
                     value ^= evaluate_word(hi, column + 32u, active);
+                // Only the leading 24 bits survive conversion to Float32.
+                if (m_scrambler)
+                    return dr::select(active, m_scrambler->scramble(value, d, 24), 0u);
                 return value;
             },
             [active](UInt32 lo, UInt32 hi, UInt32 d) {
@@ -155,6 +175,8 @@ public:
             drjit::traverse_fn(m_first_index, payload, cb, "m_first_index");
             drjit::traverse_fn(m_columns, payload, cb, "m_columns");
             drjit::traverse_fn(m_pixel_order, payload, cb, "m_pixel_order");
+            if (m_scrambler)
+                drjit::traverse_fn(*m_scrambler, payload, cb, "m_scrambler");
         } else {
             // The path loop mutates the dimension counter in each active lane.
             drjit::traverse_fn(m_dimension_index, payload, cb, "m_dimension_index");
@@ -163,8 +185,9 @@ public:
 
     std::string to_string() const override {
         return tfm::format("SZSampler[sample_count=%u, pixel_order=%s, "
-                           "dimensions=%u, columns=%u]",
+                           "scramble=%s, dimensions=%u, columns=%u]",
                            m_sample_count, m_pixel_order.name(),
+                           m_scrambler ? "true" : "false",
                            sz::default_dimension_count, sz::default_columns_per_generator);
     }
 
@@ -176,9 +199,10 @@ public:
         establish_precision();
     }
 
-    void set_render_context(const ScalarVector2u &size,
-                            const UInt32 & /* seed */) override {
+    void set_render_context(const ScalarVector2u &size, const UInt32 &seed) override {
         m_pixel_order.set_grid_size(size);
+        if (m_scrambler)
+            m_scrambler->set_seed(m_base_seed + seed);
         establish_precision();
     }
 
@@ -195,6 +219,7 @@ private:
         : Base(sampler),
           m_columns(sampler.m_columns),
           m_pixel_order(sampler.m_pixel_order),
+          m_scrambler(sampler.m_scrambler),
           m_64_bits_index(sampler.m_64_bits_index),
           m_first_index(sampler.m_first_index) {}
 
@@ -237,6 +262,7 @@ private:
 
     ColumnBuffer m_columns;
     z_indexing::PixelOrder<UInt32> m_pixel_order;
+    std::optional<scrambling::ARTOwen<UInt32>> m_scrambler;
     bool m_64_bits_index = false;
     UInt64 m_first_index = 0;
 };
