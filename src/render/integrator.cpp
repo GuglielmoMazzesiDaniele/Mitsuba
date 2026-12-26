@@ -205,11 +205,16 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
     ScalarVector2u film_size = film->crop_size() + 2 * border;
 
     // Potentially adjust the number of samples per pixel if spp != 0
-    Sampler *sensor_sampler = sensor->sampler();
+    ref<Sampler> sampler = sensor->sampler();
     if (spp)
-        sensor_sampler->set_sample_count(spp);
-    spp = sensor_sampler->sample_count();
-    sensor_sampler->set_film_size(film->size() + 2 * border);
+        sampler->set_sample_count(spp);
+    spp = sampler->sample_count();
+
+    // Keep JIT variables off the sensor so frozen functions can reuse the scene.
+    // Scalar workers inherit this context when they fork, before per-pixel seeding.
+    if constexpr (dr::is_jit_v<Float>)
+        sampler = sampler->clone();
+    sampler->set_render_context(film->size() + 2 * border, seed);
 
     uint32_t spp_per_pass = (m_samples_per_pass == (uint32_t) -1)
                                     ? spp
@@ -280,7 +285,7 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
             dr::blocked_range<uint32_t>(0, total_blocks, grain_size),
             [&](const dr::blocked_range<uint32_t> &range) {
                 // Fork a non-overlapping sampler for the current worker
-                ref<Sampler> sampler = sensor->sampler()->fork();
+                ref<Sampler> worker_sampler = sampler->fork();
 
                 ref<ImageBlock> block = film->create_block(
                     ScalarVector2u(block_size) /* size */,
@@ -299,7 +304,7 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
                     block->set_offset(info.offset - border);
 
                     const uint32_t first_sample = info.pass_index * spp_per_pass;
-                    render_block(scene, sensor, sampler, block, aovs.get(),
+                    render_block(scene, sensor, worker_sampler, block, aovs.get(),
                                  spp_per_pass, seed, info.block_id, block_size,
                                  first_sample);
 
@@ -330,6 +335,9 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
             spp_per_pass /=
                 (uint32_t)((wavefront_size + wavefront_size_limit - 1) /
                            wavefront_size_limit);
+            if (spp_per_pass == 0)
+                Throw("A single sample per pixel exceeds the JIT wavefront limit. "
+                      "Render a smaller crop.");
             n_passes       = spp / spp_per_pass;
             wavefront_size = (size_t) film_size.x() * (size_t) film_size.y() *
                              (size_t) spp_per_pass;
@@ -353,10 +361,6 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
                       "rendering was requested.");
             evaluate = true;
         }
-
-        // Use a private sampler copy. Seeding the sensor's own sampler would
-        // add JIT variables to the scene and force frozen functions to re-record.
-        ref<Sampler> sampler = sensor->sampler()->clone();
 
         // Inform the sampler about the passes (needed in vectorized modes)
         sampler->set_samples_per_wavefront(spp_per_pass);
@@ -389,7 +393,7 @@ SamplingIntegrator<Float, Spectrum>::render(Scene *scene,
         Vector2i pos = Vector2i(Int32(x), Int32(y)) + (Point2i(lp.crop_offset) - border);
 
         // Each lane starts at its within-pixel offset. advance() handles later passes.
-        sampler->set_sample_context(Point2i(pos + border), idx - pixel * spp_per_pass);
+        sampler->set_pixel_context(Point2i(pos + border), idx - pixel * spp_per_pass);
 
         // Mapping from pixel coordinates to the unit square of the crop window
         Vector2f scale  = 1.f / Vector2f(lp.crop_size),
@@ -463,7 +467,7 @@ MI_VARIANT void SamplingIntegrator<Float, Spectrum>::render_block(const Scene *s
                 continue;
 
             Point2i pixel = Point2i(pos) + block->offset();
-            sampler->set_sample_context(pixel + border, first_sample);
+            sampler->set_pixel_context(pixel + border, first_sample);
             Point2f pos_f(pixel);
             for (uint32_t j = 0; j < sample_count && !should_stop(); ++j) {
                 render_sample(scene, sensor, sampler, block, aovs, pos_f,

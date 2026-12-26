@@ -6,10 +6,9 @@
 #include <drjit/random.h>
 #include <drjit/while_loop.h>
 #include <algorithm>
-#include <limits>
 
-#include "sz/sz-tables.h"
-#include "sz/z-index.h"
+#include "sz-z/sz-tables.h"
+#include "sz-z/z-index.h"
 
 NAMESPACE_BEGIN(mitsuba)
 
@@ -31,24 +30,28 @@ generator matrices. Each matrix maps a 64-bit index to a 32-bit coordinate.
 
  * - pixel_order
    - |string|
-   - Choose :monosp:`raster`, :monosp:`morton` or :monosp:`zhash` (default).
-     Raster order assigns ranks row by row. Morton order interleaves the
-     bits of the pixel coordinates. ZHash permutes the four children of
-     each Morton node using its original prefix, preserving consecutive
-     ranks within aligned square tiles.
+   - Choose :monosp:`raster`, :monosp:`morton`, :monosp:`zhash`
+     or :monosp:`qart` (default). Raster order assigns ranks row by row.
+     Morton order interleaves the coordinate bits. ZHash and Q-ART shuffle
+     the four children of each Morton node, preserving consecutive ranks
+     within aligned square tiles. ZHash uses the original Morton prefix.
+     Q-ART uses a fixed matrix per symbol and XOR bits inherited from
+     ancestor nodes.
 
 Each pixel receives :monosp:`sample_count` consecutive points starting at
 its rank in the full sampling grid multiplied by :monosp:`sample_count`.
 Cropping and splitting a render into passes preserve these assignments.
-All three orders are deterministic. Changing the seed repeats the same points.
+All four orders are deterministic. Changing the seed repeats the same points.
+
+Each axis of the full sampling grid, including the reconstruction filter
+border, may contain up to 65536 pixels. Pixel ranks occupy 32 bits.
+ZHash and Q-ART traverse the smallest power-of-two square enclosing the
+grid. The sampler uses 64-bit point indices when the rank bound and sample
+count require more than 32 bits.
 
 Coordinates are generated in single precision. Starting at dimension 256
 (zero-based), the sampler uses Philox4x32 with the global point index and
 dimension as counters.
-
-If the film size and sample count together require an index wider than
-64 bits, the sampler raises an exception. Set a valid configuration before
-reusing the sampler.
 
 */
 
@@ -64,7 +67,7 @@ public:
         : Base(props),
           m_columns(dr::load<ColumnBuffer>(sz::default_generators.data(),
                                            sz::default_generators.size())),
-          m_pixel_order(props.get<std::string_view>("pixel_order", "zhash")) {
+          m_pixel_order(props.get<std::string_view>("pixel_order", "qart")) {
         set_sample_count(m_sample_count);
     }
 
@@ -76,14 +79,14 @@ public:
         if (m_wavefront_size % sample_stride != 0)
             Throw("SZ sampler requires a whole number of pixels in the wavefront.");
 
-        // Scalar rendering seeds every pixel. Consecutive single-lane seeds
-        // have the same rank bound, and the film and SPP setters handle changes.
+        // Repeated single-lane seeds have the same rank bound. Changes to
+        // the render context or SPP already update the index precision.
         if (previous_size != 1 || m_wavefront_size != 1)
             establish_precision();
 
         // Group standalone lanes into pixels until the camera supplies coordinates.
         UInt32 lane = dr::arange<UInt32>(m_wavefront_size);
-        m_first_index = first_index(UInt64(lane / sample_stride), lane % sample_stride);
+        m_first_index = first_index(lane / sample_stride, lane % sample_stride);
     }
 
     ref<Sampler<Float, Spectrum>> fork() override {
@@ -151,6 +154,7 @@ public:
             Base::traverse_cb(payload, cb);
             drjit::traverse_fn(m_first_index, payload, cb, "m_first_index");
             drjit::traverse_fn(m_columns, payload, cb, "m_columns");
+            drjit::traverse_fn(m_pixel_order, payload, cb, "m_pixel_order");
         } else {
             // The path loop mutates the dimension counter in each active lane.
             drjit::traverse_fn(m_dimension_index, payload, cb, "m_dimension_index");
@@ -172,20 +176,16 @@ public:
         establish_precision();
     }
 
-    void set_sample_context(const Point2i &pixel, const UInt32 &sample_index) override {
-        Assert(seeded());
-        if (!m_film_size.x())
-            Throw("Call set_film_size() before set_sample_context().");
-
-        m_first_index = first_index(m_pixel_order.rank(pixel, m_film_size), sample_index);
+    void set_render_context(const ScalarVector2u &size,
+                            const UInt32 & /* seed */) override {
+        m_pixel_order.set_grid_size(size);
+        establish_precision();
     }
 
-    void set_film_size(const ScalarVector2u &size) override {
-        if (!size.x() || !size.y())
-            Throw("SZ requires a nonempty sampling grid.");
-
-        m_film_size = size;
-        establish_precision();
+    void set_pixel_context(const Point2i &pixel, const UInt32 &sample_index) override {
+        Assert(seeded());
+        UInt32 rank = m_pixel_order.rank(UInt32(pixel.x()), UInt32(pixel.y()));
+        m_first_index = first_index(rank, sample_index);
     }
 
     MI_DECLARE_CLASS(SZSampler)
@@ -195,34 +195,23 @@ private:
         : Base(sampler),
           m_columns(sampler.m_columns),
           m_pixel_order(sampler.m_pixel_order),
-          m_film_size(sampler.m_film_size),
-          m_64_bits_rank(sampler.m_64_bits_rank),
           m_64_bits_index(sampler.m_64_bits_index),
           m_first_index(sampler.m_first_index) {}
 
     void establish_precision() {
-        // A cropped wavefront can cover only a small part of the full film.
-        const uint64_t pixels = m_wavefront_size / m_samples_per_wavefront;
-        uint64_t max_rank = pixels ? pixels - 1 : 0;
-        if (m_film_size.x())
-            max_rank = std::max(max_rank, m_pixel_order.max_rank(m_film_size));
+        // Standalone lanes and a cropped render can have different rank bounds.
+        uint32_t pixels = m_wavefront_size / m_samples_per_wavefront;
+        uint32_t max_rank = std::max(m_pixel_order.max_rank(), pixels ? pixels - 1u : 0u);
 
-        // Include the last offset of the last pass. Exactly 2^64 samples fit.
-        constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
-        const uint64_t last_offset = m_sample_count - 1u;
-        if (max_rank > (limit - last_offset) / m_sample_count)
-            Throw("The SZ sampling grid exceeds the 64-bit index range.");
-
-        m_64_bits_rank = max_rank > UINT32_MAX;
-        m_64_bits_index = max_rank * m_sample_count + last_offset > UINT32_MAX;
+        // Include all offsets in the last pixel. Exactly 2^32 indices still fit.
+        uint64_t point_count = (uint64_t(max_rank) + 1) * m_sample_count;
+        m_64_bits_index = point_count > (uint64_t(1) << 32);
     }
 
-    UInt64 first_index(UInt64 rank, UInt32 sample_index) const {
-        if (m_64_bits_rank)
-            return rank * m_sample_count + UInt64(sample_index);
+    UInt64 first_index(UInt32 rank, UInt32 sample_index) const {
         if (m_64_bits_index)
-            return dr::mul_wide(UInt32(rank), m_sample_count) + UInt64(sample_index);
-        return UInt64(UInt32(rank) * m_sample_count + sample_index);
+            return dr::mul_wide(rank, m_sample_count) + UInt64(sample_index);
+        return UInt64(rank * m_sample_count + sample_index);
     }
 
     UInt32 evaluate_word(UInt32 bits, UInt32 first_column, Mask active) const {
@@ -247,11 +236,9 @@ private:
     using ColumnBuffer = DynamicBuffer<UInt32>;
 
     ColumnBuffer m_columns;
-    sz::PixelOrder m_pixel_order;
-    ScalarVector2u m_film_size = ScalarVector2u(0);
-    bool m_64_bits_rank        = false;
-    bool m_64_bits_index       = false;
-    UInt64 m_first_index       = 0;
+    z_indexing::PixelOrder<UInt32> m_pixel_order;
+    bool m_64_bits_index = false;
+    UInt64 m_first_index = 0;
 };
 
 MI_EXPORT_PLUGIN(SZSampler)

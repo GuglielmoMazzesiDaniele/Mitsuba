@@ -19,12 +19,17 @@ NAMESPACE_BEGIN(mitsuba)
  * infinite-dimensional point (`next_1d()`, `next_2d()`), or by
  * discarding the current point and generating another one (`advance()`).
  *
+ * Camera integrators call `set_render_context()` once with the full grid
+ * and the original render seed. After `seed()`, `set_pixel_context()`
+ * identifies each lane's pixel and its first sample. Both hooks do nothing
+ * by default, so standalone sampling needs neither call.
+ *
  * Scalar and vectorized rendering algorithms interact with the sampler
  * interface in a slightly different way:
  *
  * Scalar rendering algorithm:
  *
- * 1. The rendering algorithm first invokes `seed()` to initialize the
+ * 1. The rendering algorithm invokes `seed()` to initialize the
  *    sampler state.
  *
  * 2. The first pixel sample can now be computed, after which `advance()`
@@ -47,10 +52,8 @@ NAMESPACE_BEGIN(mitsuba)
  *
  * 2. The rendering algorithm then invokes `seed()` to initialize the
  *    sampler state, and to inform the sampler of the wavefront size,
- *    i.e., how many sampler evaluations should be performed in parallel,
- *    accounting for all passes. The initialization ensures that the set of
- *    parallel samplers is mutually statistically independent (in a
- *    pseudo/quasi-random sense).
+ *    i.e., how many sampler evaluations should be performed in parallel
+ *    during one pass.
  *
  * 3. `advance()` can be used to advance to the next point.
  *
@@ -119,11 +122,13 @@ public:
     virtual void set_sample_count(uint32_t spp) { m_sample_count = spp; }
 
     /**
-     * Configure the full sampling grid before forking or cloning a sampler.
-     * The grid includes any reconstruction filter border and is independent
-     * of the crop window. Forks and clones should preserve this setting.
+     * Set the full sampling grid and the original render seed once per render.
+     * The grid includes any filter border and is independent of the crop.
+     * The seed precedes any per-pixel changes made by the integrator.
+     * Forks and clones should preserve this context.
      */
-    virtual void set_film_size(const ScalarVector2u & /* size */) { }
+    virtual void set_render_context(const ScalarVector2u & /* size */,
+                                    const UInt32 & /* seed */) { }
 
     /**
      * Identify the first sample in each lane after seeding a camera sampler.
@@ -131,8 +136,8 @@ public:
      * index is zero-based within the pixel and includes earlier passes.
      * Subsequent calls to advance() step by the samples per wavefront.
      */
-    virtual void set_sample_context(const Point2i & /* pixel */,
-                                    const UInt32 & /* sample_index */) { }
+    virtual void set_pixel_context(const Point2i & /* pixel */,
+                                   const UInt32 & /* sample_index */) { }
 
     /// Return the size of the wavefront (or 0, if not seeded)
     uint32_t wavefront_size() const { return m_wavefront_size; };

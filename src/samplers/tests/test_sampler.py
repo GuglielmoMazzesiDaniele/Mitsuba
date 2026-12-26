@@ -206,3 +206,17 @@ def test12_xml_configuration(variants_vec_backends_once_rgb):
     sampler = mi.load_string(xml_config)
     assert sampler is not None
     assert sampler.sample_count() == 16
+
+
+@pytest.mark.parametrize("kind", [
+    "independent", "stratified", "multijitter", "orthogonal", "ldsampler"
+])
+def test13_camera_context_is_optional(variants_all_backends_once, kind):
+    sampler = mi.load_dict({"type": kind, "sample_count": 4})
+    sampler.seed(7, 1)
+    expected = sampler.next_2d()
+
+    sampler.set_render_context(mi.ScalarVector2u(8, 8), 37)
+    sampler.seed(7, 1)
+    sampler.set_pixel_context(mi.Point2i(3, 5), 2)
+    assert dr.all(sampler.next_2d() == expected, axis=None)

@@ -277,7 +277,7 @@ class ADIntegrator(mi.CppADIntegrator):
 
         # Address the full sampling grid before removing the filter border.
         pos += mi.Vector2i(film.crop_offset())
-        sampler.set_sample_context(mi.Point2i(pos), lane - idx * spp)
+        sampler.set_pixel_context(mi.Point2i(pos), lane - idx * spp)
 
         if film.sample_border():
             pos -= border_size
@@ -364,16 +364,14 @@ class ADIntegrator(mi.CppADIntegrator):
 
         border = film.rfilter().border_size() if film.sample_border() else 0
         film_size = film.crop_size() + 2 * border
-        sampler.set_film_size(film.size() + 2 * border)
+        sampler.set_render_context(film.size() + 2 * border, seed)
 
         wavefront_size = dr.prod(film_size) * spp
 
-        if wavefront_size > 2**32:
-            raise Exception(
-                "The total number of Monte Carlo samples required by this "
-                "rendering task (%i) exceeds 2^32 = 4294967296. Please use "
-                "fewer samples per pixel or render using multiple passes."
-                % wavefront_size)
+        if wavefront_size >= 2**32:
+            raise RuntimeError(
+                f"This render requires {wavefront_size} samples in one wavefront. "
+                "Use fewer than 2^32 samples per pass or render a smaller crop.")
 
         sampler.seed(seed, wavefront_size)
 

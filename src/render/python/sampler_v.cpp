@@ -37,12 +37,12 @@ public:
         NB_OVERRIDE(set_sample_count, spp);
     }
 
-    void set_film_size(const ScalarVector2u &size) override {
-        NB_OVERRIDE(set_film_size, size);
+    void set_render_context(const ScalarVector2u &size, const UInt32 &seed) override {
+        NB_OVERRIDE(set_render_context, size, seed);
     }
 
-    void set_sample_context(const Point2i &pixel, const UInt32 &sample_index) override {
-        NB_OVERRIDE(set_sample_context, pixel, sample_index);
+    void set_pixel_context(const Point2i &pixel, const UInt32 &sample_index) override {
+        NB_OVERRIDE(set_pixel_context, pixel, sample_index);
     }
 
     void schedule_state() override {
@@ -75,8 +75,8 @@ MI_PY_EXPORT(Sampler) {
         .def_method(Sampler, wavefront_size)
         .def_method(Sampler, set_samples_per_wavefront, "samples_per_wavefront"_a)
         .def_method(Sampler, set_sample_count, "spp"_a)
-        .def_method(Sampler, set_film_size, "size"_a)
-        .def_method(Sampler, set_sample_context, "pixel"_a, "sample_index"_a)
+        .def_method(Sampler, set_render_context, "size"_a, "seed"_a)
+        .def_method(Sampler, set_pixel_context, "pixel"_a, "sample_index"_a)
         .def_method(Sampler, advance)
         .def_method(Sampler, schedule_state)
         .def_method(Sampler, seed, "seed"_a, "wavefront_size"_a = (uint32_t) -1)
