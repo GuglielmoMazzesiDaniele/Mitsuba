@@ -19,7 +19,7 @@ inline constexpr bool default_ensemble = true;
 inline constexpr uint32_t default_dimension_count = 256;
 inline constexpr uint32_t default_columns_per_generator = 64;
 
-constexpr std::array<uint32_t, default_dimension_count * default_columns_per_generator>
+inline constexpr std::array<uint32_t, default_dimension_count * default_columns_per_generator>
     default_generators = {
     // Dimension 0
     0x80000000u, 0x40000000u, 0x20000000u, 0x10000000u, 0x08000000u, 0x04000000u, 0x02000000u, 0x01000000u,
